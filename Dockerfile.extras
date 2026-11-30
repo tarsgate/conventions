@@ -1,8 +1,8 @@
 diff --git a/Dockerfile.base b/Dockerfile.base
-index 29e658e..eb510d1 100644
+index 29e658e..7e680dd 100644
 --- a/Dockerfile.base
 +++ b/Dockerfile.base
-@@ -15,6 +15,128 @@ RUN apt --yes install --no-install-recommends dotnet-sdk-10.0
+@@ -15,6 +15,129 @@ RUN apt --yes install --no-install-recommends dotnet-sdk-10.0
  # commitlint depends on npm
  RUN apt --yes install --no-install-recommends npm
  
@@ -116,6 +116,7 @@ index 29e658e..eb510d1 100644
 +RUN installPulumiProvider.fsx lnvps 0.0.53
 +RUN installPulumiProvider.fsx namesilo 0.0.7
 +RUN installPulumiProvider.fsx unhumandomains 0.0.11
++RUN installPulumiProvider.fsx satsdns 0.0.9
 +
 +# Install Xray (use script in latest commit in XTLS/Xray-install repo as of writing this script)
 +RUN wget https://raw.githubusercontent.com/XTLS/Xray-install/b7410c4e2fe2ed5c0ddca508eba2f4e42a91e1d2/install-release.sh
