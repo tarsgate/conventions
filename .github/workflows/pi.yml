@@ -31,8 +31,8 @@ jobs:
       - name: Run Pi agent
         id: pi-step
 
-        # e7bc21262bbc4f2b64b6e8b0eb1727aa321add80 = v2.30.2-develop.d5e244b ( 2.30.2+PR437 ) which depends on Pi v1.5.2
-        uses: tarsgate/pi-coding-agent-action@e7bc21262bbc4f2b64b6e8b0eb1727aa321add80
+        # e7bc21262bbc4f2b64b6e8b0eb1727aa321add80 = v2.31.+ which depends on Pi v1.8.0
+        uses: tarsgate/pi-coding-agent-action@a2c21d60a12fc5217542ce046c07b7ad912b87f3
 
         # we want to still upload session artifacts even if it fails (to diagnose problems)
         continue-on-error: true
