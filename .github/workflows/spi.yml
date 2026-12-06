@@ -1,0 +1,85 @@
+# Setup (public repo):
+# 1. Put both workflows on their respective default branches.
+#    repository_dispatch always runs on the receiving repo's default branch.
+# 2. In Settings > Secrets and variables > Actions, add these repository secrets:
+#      COMMENT_BRIDGE_TOKEN: the same classic PAT (repo scope) used by the
+#        private workflow. Its owner needs private issue access and write
+#        access to this repo.
+#      PRIVATE_REPO: the private repo's OWNER/REPO. Keep the name in the secret,
+#        not in this public file.
+# 3. As the PAT owner, post a new comment on a regular private issue with a line
+#    starting with `/spi ` (case-insensitive), e.g. `/spi test payload`.
+#    The public run should say "Private comment fetched and validated."
+#    without printing the payload.
+#    Until a processor is wired up, the workflow discards the payload.
+# Do not pass the token to privileged workflows that run code from forks.
+
+name: Process private issue comment
+
+on:
+  repository_dispatch:
+    types: [spi]
+
+# API calls use COMMENT_BRIDGE_TOKEN, so grant the built-in GITHUB_TOKEN no
+# permissions rather than inheriting the repository's defaults.
+permissions: {}
+
+jobs:
+  process-comment:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Fetch and validate private comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.COMMENT_BRIDGE_TOKEN }}
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
+          COMMENT_ID: ${{ github.event.client_payload.comment_id }}
+        run: |
+          # Like `echo off` in a Windows batch file, this disables command tracing.
+          # That keeps expanded commands from exposing private data in the logs.
+          set +x
+
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo 'Set the COMMENT_BRIDGE_TOKEN repository secret.' >&2
+            exit 1
+          fi
+
+          if [[ ! "$PRIVATE_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo 'Set the PRIVATE_REPO repository secret to OWNER/REPO.' >&2
+            exit 1
+          fi
+
+          if [[ ! "$COMMENT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Invalid issue comment ID.' >&2
+            exit 1
+          fi
+
+          if ! token_owner=$(gh api --hostname github.com user --jq .login 2>/dev/null) ||
+             [[ -z "$token_owner" ]]; then
+            echo 'Could not identify the comment bridge token owner.' >&2
+            exit 1
+          fi
+          shopt -s nocasematch
+          if [[ "$GITHUB_ACTOR" != "$token_owner" || "$GITHUB_TRIGGERING_ACTOR" != "$token_owner" ]]; then
+            echo 'Ignoring dispatch or rerun from an account other than the token owner.'
+            exit 0
+          fi
+
+          # Keep the entire comment body, including the /spi line and any text
+          # before it. Don't print the response or raw API and parser errors.
+          if ! payload_json=$(
+            gh api --hostname github.com --method GET \
+              "repos/$PRIVATE_REPO/issues/comments/$COMMENT_ID" 2>/dev/null |
+              jq --compact-output --exit-status \
+                '.body | select(type == "string")' 2>/dev/null
+          ); then
+            echo 'Could not fetch the private issue comment body.' >&2
+            exit 1
+          fi
+
+          # Replace the sink with the trusted processor. It receives the full
+          # comment on stdin; its output stays private.
+          printf '%s' "$payload_json" | jq --join-output '.' 2>/dev/null |
+            cat >/dev/null 2>&1
+          echo 'Private comment fetched and validated.'
