@@ -1,0 +1,130 @@
+# Setup (public repo):
+# 1. Put both workflows on their respective default branches.
+#    repository_dispatch always runs on the receiving repo's default branch.
+# 2. In Settings > Secrets and variables > Actions, add these repository secrets:
+#      COMMENT_BRIDGE_TOKEN: the same classic PAT (repo scope) used by the
+#        private workflow. Its owner needs private issue access and write
+#        access to this repo.
+#      PRIVATE_REPO: the private repo's OWNER/REPO. Keep the name in the secret,
+#        not in this public file.
+#      GH_REPO_BOT_ACCESS_TOKEN and PPQ_API_KEY: the same secrets as pi.yml.
+# 3. As the PAT owner, post a new comment on a regular private issue with a line
+#    starting with `/spi ` (case-insensitive), e.g. `/spi test payload`.
+#    Pi receives the full comment. The prompt and response can appear in the
+#    public logs and session artifacts, so only use comments you can share.
+# Do not pass the token to privileged workflows that run code from forks.
+
+name: Process private issue comment
+
+on:
+  repository_dispatch:
+    types: [spi]
+
+# Fetching uses COMMENT_BRIDGE_TOKEN, and Pi uses GH_REPO_BOT_ACCESS_TOKEN.
+# Grant the built-in GITHUB_TOKEN no permissions rather than inheriting defaults.
+permissions: {}
+
+jobs:
+  process-comment:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - name: Fetch and validate private comment
+        id: fetch-comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.COMMENT_BRIDGE_TOKEN }}
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
+          COMMENT_ID: ${{ github.event.client_payload.comment_id }}
+        run: |
+          # Like `echo off` in a Windows batch file, this disables command tracing.
+          # That keeps expanded commands from exposing private data in the logs.
+          set +x
+
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo 'Set the COMMENT_BRIDGE_TOKEN repository secret.' >&2
+            exit 1
+          fi
+
+          if [[ ! "$PRIVATE_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo 'Set the PRIVATE_REPO repository secret to OWNER/REPO.' >&2
+            exit 1
+          fi
+
+          if [[ ! "$COMMENT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Invalid issue comment ID.' >&2
+            exit 1
+          fi
+
+          if ! token_owner=$(gh api --hostname github.com user --jq .login 2>/dev/null) ||
+             [[ -z "$token_owner" ]]; then
+            echo 'Could not identify the comment bridge token owner.' >&2
+            exit 1
+          fi
+          shopt -s nocasematch
+          if [[ "$GITHUB_ACTOR" != "$token_owner" || "$GITHUB_TRIGGERING_ACTOR" != "$token_owner" ]]; then
+            echo 'Ignoring dispatch or rerun from an account other than the token owner.'
+            exit 0
+          fi
+
+          if ! prompt_json=$(
+            gh api --hostname github.com --method GET \
+              "repos/$PRIVATE_REPO/issues/comments/$COMMENT_ID" 2>/dev/null |
+              jq --compact-output --exit-status \
+                '.body | select(type == "string")' 2>/dev/null
+          ); then
+            echo 'Could not fetch the private issue comment body.' >&2
+            exit 1
+          fi
+
+          # A random delimiter preserves multiline text in the step output.
+          delimiter="SPI_PROMPT_$(openssl rand -hex 16)"
+          {
+            printf 'prompt<<%s\n' "$delimiter"
+            printf '%s' "$prompt_json" | jq --join-output '.'
+            printf '\n%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+          echo 'Private comment fetched and validated.'
+
+      - name: Setup Node
+        if: steps.fetch-comment.outputs.prompt != ''
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Check out the public repository
+        if: steps.fetch-comment.outputs.prompt != ''
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_REPO_BOT_ACCESS_TOKEN }}
+
+      - name: Run Pi agent
+        id: pi-step
+        if: steps.fetch-comment.outputs.prompt != ''
+        # Keep this revision in sync with the action pin in pi.yml.
+        uses: tarsgate/pi-coding-agent-action@a2c21d60a12fc5217542ce046c07b7ad912b87f3
+        with:
+          github_token: ${{ secrets.GH_REPO_BOT_ACCESS_TOKEN }}
+          provider: ppq
+          model: auto
+          token: ${{ secrets.PPQ_API_KEY }}
+          prompt: ${{ steps.fetch-comment.outputs.prompt }}
+          branch_name_template: "wip/spi/{timestamp}"
+          export_session_html: true
+          export_session_jsonl: true
+          share_session: false
+          extensions: |
+            npm:awto-pi-lot
+
+      # Upload any available session artifacts even if the Pi step failed.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pi-step.outputs.session_html_path != '' }}
+        with:
+          name: pi-session-html-${{ github.run_number }}
+          path: ${{ steps.pi-step.outputs.session_html_path }}
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pi-step.outputs.session_jsonl_path != '' }}
+        with:
+          name: pi-session-jsonl-${{ github.run_number }}
+          path: ${{ steps.pi-step.outputs.session_jsonl_path }}
