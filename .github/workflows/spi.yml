@@ -7,11 +7,11 @@
 #        access to this repo.
 #      PRIVATE_REPO: the private repo's OWNER/REPO. Keep the name in the secret,
 #        not in this public file.
+#      GH_REPO_BOT_ACCESS_TOKEN and PPQ_API_KEY: the same secrets as pi.yml.
 # 3. As the PAT owner, post a new comment on a regular private issue with a line
 #    starting with `/spi ` (case-insensitive), e.g. `/spi test payload`.
-#    The public run should say "Private comment fetched and validated."
-#    without printing the payload.
-#    Until a processor is wired up, the workflow discards the payload.
+#    Pi receives the full comment. The prompt and response can appear in the
+#    public logs and session artifacts, so only use comments you can share.
 # Do not pass the token to privileged workflows that run code from forks.
 
 name: Process private issue comment
@@ -20,16 +20,17 @@ on:
   repository_dispatch:
     types: [spi]
 
-# API calls use COMMENT_BRIDGE_TOKEN, so grant the built-in GITHUB_TOKEN no
-# permissions rather than inheriting the repository's defaults.
+# Fetching uses COMMENT_BRIDGE_TOKEN, and Pi uses GH_REPO_BOT_ACCESS_TOKEN.
+# Grant the built-in GITHUB_TOKEN no permissions rather than inheriting defaults.
 permissions: {}
 
 jobs:
   process-comment:
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 90
     steps:
       - name: Fetch and validate private comment
+        id: fetch-comment
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.COMMENT_BRIDGE_TOKEN }}
@@ -66,9 +67,7 @@ jobs:
             exit 0
           fi
 
-          # Keep the entire comment body, including the /spi line and any text
-          # before it. Don't print the response or raw API and parser errors.
-          if ! payload_json=$(
+          if ! prompt_json=$(
             gh api --hostname github.com --method GET \
               "repos/$PRIVATE_REPO/issues/comments/$COMMENT_ID" 2>/dev/null |
               jq --compact-output --exit-status \
@@ -78,8 +77,54 @@ jobs:
             exit 1
           fi
 
-          # Replace the sink with the trusted processor. It receives the full
-          # comment on stdin; its output stays private.
-          printf '%s' "$payload_json" | jq --join-output '.' 2>/dev/null |
-            cat >/dev/null 2>&1
+          # A random delimiter preserves multiline text in the step output.
+          delimiter="SPI_PROMPT_$(openssl rand -hex 16)"
+          {
+            printf 'prompt<<%s\n' "$delimiter"
+            printf '%s' "$prompt_json" | jq --join-output '.'
+            printf '\n%s\n' "$delimiter"
+          } >> "$GITHUB_OUTPUT"
           echo 'Private comment fetched and validated.'
+
+      - name: Setup Node
+        if: steps.fetch-comment.outputs.prompt != ''
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Check out the public repository
+        if: steps.fetch-comment.outputs.prompt != ''
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_REPO_BOT_ACCESS_TOKEN }}
+
+      - name: Run Pi agent
+        id: pi-step
+        if: steps.fetch-comment.outputs.prompt != ''
+        # Keep this revision in sync with the action pin in pi.yml.
+        uses: tarsgate/pi-coding-agent-action@a2c21d60a12fc5217542ce046c07b7ad912b87f3
+        with:
+          github_token: ${{ secrets.GH_REPO_BOT_ACCESS_TOKEN }}
+          provider: ppq
+          model: auto
+          token: ${{ secrets.PPQ_API_KEY }}
+          prompt: ${{ steps.fetch-comment.outputs.prompt }}
+          branch_name_template: "wip/spi/{timestamp}"
+          export_session_html: true
+          export_session_jsonl: true
+          share_session: false
+          extensions: |
+            npm:awto-pi-lot
+
+      # Upload any available session artifacts even if the Pi step failed.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pi-step.outputs.session_html_path != '' }}
+        with:
+          name: pi-session-html-${{ github.run_number }}
+          path: ${{ steps.pi-step.outputs.session_html_path }}
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pi-step.outputs.session_jsonl_path != '' }}
+        with:
+          name: pi-session-jsonl-${{ github.run_number }}
+          path: ${{ steps.pi-step.outputs.session_jsonl_path }}
