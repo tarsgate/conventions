@@ -576,6 +576,10 @@ let allowedNonVerboseFlags =
 
         // bash builtin read has no verbose equivalent for its raw mode flag
         "read -r"
+
+        // more shit from bash:
+        "shopt -s"
+        "[[ -z"
     }
 
 let GetNonVerboseFlagLines(fileInfo: FileInfo) =
