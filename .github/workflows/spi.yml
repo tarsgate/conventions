@@ -9,12 +9,12 @@
 #        not in this public file.
 #      GH_REPO_BOT_ACCESS_TOKEN and PPQ_API_KEY: the same secrets as pi.yml.
 # 3. As the PAT owner, post a new comment on a regular private issue with a line
-#    starting with `/spi ` (case-insensitive), e.g. `/spi test payload`.
-#    Pi receives the full comment. The prompt and response can appear in the
-#    public logs and session artifacts, so only use comments you can share.
+#    starting with `/pi ` (case-insensitive), e.g. `/pi test payload`.
+#    Pi receives the issue URL, title, description, and sanitized comment.
+#    This prompt and the response can appear in public logs and artifacts.
 # Do not pass the token to privileged workflows that run code from forks.
 
-name: Process private issue comment
+name: Pi agent from external repo
 
 on:
   repository_dispatch:
@@ -25,17 +25,15 @@ on:
 permissions: {}
 
 jobs:
-  process-comment:
+  pi-agent:
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
-      - name: Fetch and validate private comment
-        id: fetch-comment
+      - name: Authorize dispatch
+        id: authorize
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.COMMENT_BRIDGE_TOKEN }}
-          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
-          COMMENT_ID: ${{ github.event.client_payload.comment_id }}
         run: |
           # Like `echo off` in a Windows batch file, this disables command tracing.
           # That keeps expanded commands from exposing private data in the logs.
@@ -43,16 +41,6 @@ jobs:
 
           if [[ -z "$GH_TOKEN" ]]; then
             echo 'Set the COMMENT_BRIDGE_TOKEN repository secret.' >&2
-            exit 1
-          fi
-
-          if [[ ! "$PRIVATE_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]]; then
-            echo 'Set the PRIVATE_REPO repository secret to OWNER/REPO.' >&2
-            exit 1
-          fi
-
-          if [[ ! "$COMMENT_ID" =~ ^[1-9][0-9]*$ ]]; then
-            echo 'Invalid issue comment ID.' >&2
             exit 1
           fi
 
@@ -66,14 +54,36 @@ jobs:
             echo 'Ignoring dispatch or rerun from an account other than the token owner.'
             exit 0
           fi
+          printf 'authorized=true\n' >> "$GITHUB_OUTPUT"
 
-          if ! prompt_json=$(
-            gh api --hostname github.com --method GET \
-              "repos/$PRIVATE_REPO/issues/comments/$COMMENT_ID" 2>/dev/null |
-              jq --compact-output --exit-status \
-                '.body | select(type == "string")' 2>/dev/null
-          ); then
-            echo 'Could not fetch the private issue comment body.' >&2
+      - name: Check out the public repository
+        if: steps.authorize.outputs.authorized == 'true'
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_REPO_BOT_ACCESS_TOKEN }}
+
+      - name: Setup .NET
+        if: steps.authorize.outputs.authorized == 'true'
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Fetch issue and comment and format Pi prompt
+        id: fetch-comment
+        if: steps.authorize.outputs.authorized == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.COMMENT_BRIDGE_TOKEN }}
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
+          ISSUE_NUMBER: ${{ github.event.client_payload.issue_number }}
+          COMMENT_ID: ${{ github.event.client_payload.comment_id }}
+        run: |
+          # Like `echo off` in a Windows batch file, this disables command tracing.
+          # That keeps expanded commands from exposing private data in the logs.
+          set +x
+
+          if ! prompt_json=$(./scripts/formatPiPrompt.fsx "$ISSUE_NUMBER" "$COMMENT_ID" 2>/dev/null); then
+            echo 'Could not fetch the private issue and comment or format the prompt.' >&2
             exit 1
           fi
 
@@ -84,24 +94,18 @@ jobs:
             printf '%s' "$prompt_json" | jq --join-output '.'
             printf '\n%s\n' "$delimiter"
           } >> "$GITHUB_OUTPUT"
-          echo 'Private comment fetched and validated.'
+          echo 'Private issue and comment fetched and validated.'
 
       - name: Setup Node
-        if: steps.fetch-comment.outputs.prompt != ''
+        if: steps.fetch-comment.outcome == 'success'
         uses: actions/setup-node@v6
         with:
           node-version: 22
 
-      - name: Check out the public repository
-        if: steps.fetch-comment.outputs.prompt != ''
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GH_REPO_BOT_ACCESS_TOKEN }}
-
       - name: Run Pi agent
         id: pi-step
-        if: steps.fetch-comment.outputs.prompt != ''
-        # Keep this revision in sync with the action pin in pi.yml.
+        if: steps.fetch-comment.outcome == 'success'
+        # Keep this revision in sync with the action pin in pi.yml
         uses: tarsgate/pi-coding-agent-action@a2c21d60a12fc5217542ce046c07b7ad912b87f3
         with:
           github_token: ${{ secrets.GH_REPO_BOT_ACCESS_TOKEN }}
@@ -109,7 +113,7 @@ jobs:
           model: auto
           token: ${{ secrets.PPQ_API_KEY }}
           prompt: ${{ steps.fetch-comment.outputs.prompt }}
-          branch_name_template: "wip/spi/{timestamp}"
+          branch_name_template: "wip/pi-CnC${{ github.event.client_payload.issue_number }}-{timestamp}"
           export_session_html: true
           export_session_jsonl: true
           share_session: false
@@ -120,11 +124,11 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() && steps.pi-step.outputs.session_html_path != '' }}
         with:
-          name: pi-session-html-${{ github.run_number }}
+          name: pi-session-html-${{ github.event.client_payload.issue_number }}
           path: ${{ steps.pi-step.outputs.session_html_path }}
 
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() && steps.pi-step.outputs.session_jsonl_path != '' }}
         with:
-          name: pi-session-jsonl-${{ github.run_number }}
+          name: pi-session-jsonl-${{ github.event.client_payload.issue_number }}
           path: ${{ steps.pi-step.outputs.session_jsonl_path }}
