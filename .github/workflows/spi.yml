@@ -8,6 +8,7 @@
 #      PRIVATE_REPO: the private repo's OWNER/REPO. Keep the name in the secret,
 #        not in this public file.
 #      GH_REPO_BOT_ACCESS_TOKEN and PPQ_API_KEY: the same secrets as pi.yml.
+#        The bot token must also be able to read and comment on private issues.
 # 3. As the PAT owner, post a new comment on a regular private issue with a line
 #    starting with `/pi ` (case-insensitive), e.g. `/pi test payload`.
 #    Pi receives the issue URL, title, description, and sanitized comment.
@@ -105,10 +106,11 @@ jobs:
       - name: Run Pi agent
         id: pi-step
         if: steps.fetch-comment.outcome == 'success'
-        # Keep this revision in sync with the action pin in pi.yml
-        uses: tarsgate/pi-coding-agent-action@a2c21d60a12fc5217542ce046c07b7ad912b87f3
+        uses: tarsgate/pi-coding-agent-action@ee7eccc642db57d5b4d21708552392fcb60e0082
         with:
           github_token: ${{ secrets.GH_REPO_BOT_ACCESS_TOKEN }}
+          target_repo: ${{ secrets.PRIVATE_REPO }}
+          issue_number: ${{ github.event.client_payload.issue_number }}
           provider: ppq
           model: auto
           token: ${{ secrets.PPQ_API_KEY }}
