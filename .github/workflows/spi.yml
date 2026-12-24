@@ -113,7 +113,8 @@ jobs:
           target_repo: ${{ secrets.PRIVATE_REPO }}
           issue_number: ${{ github.event.client_payload.issue_number }}
           provider: openai
-          model: gpt-6.2-astra
+          model: gpt-6.3-astra
+          thinking_level: xhigh
           auth: ${{ secrets.SUB_OAUTH_FRAGMENT }}
           prompt: ${{ steps.fetch-comment.outputs.prompt }}
           branch_name_template: "wip/pi-CnC${{ github.event.client_payload.issue_number }}-{timestamp}"
