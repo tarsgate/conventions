@@ -19,7 +19,7 @@ name: Pi agent from external repo
 
 on:
   repository_dispatch:
-    types: [spi]
+    types: [epi]
 
 # Fetching uses COMMENT_BRIDGE_TOKEN, and Pi uses GH_REPO_BOT_ACCESS_TOKEN.
 # Grant the built-in GITHUB_TOKEN no permissions rather than inheriting defaults.
@@ -89,7 +89,7 @@ jobs:
           fi
 
           # A random delimiter preserves multiline text in the step output.
-          delimiter="SPI_PROMPT_$(openssl rand -hex 16)"
+          delimiter="EPI_PROMPT_$(openssl rand -hex 16)"
           {
             printf 'prompt<<%s\n' "$delimiter"
             printf '%s' "$prompt_json" | jq --join-output '.'
