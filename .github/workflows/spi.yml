@@ -106,14 +106,15 @@ jobs:
       - name: Run Pi agent
         id: pi-step
         if: steps.fetch-comment.outcome == 'success'
-        uses: tarsgate/pi-coding-agent-action@ee7eccc642db57d5b4d21708552392fcb60e0082
+        # last fork's HEAD (including OAuth token support)
+        uses: tarsgate/pi-coding-agent-action@066fe6aad3bb2e076fef10ced3442612b22a4baa
         with:
           github_token: ${{ secrets.GH_REPO_BOT_ACCESS_TOKEN }}
           target_repo: ${{ secrets.PRIVATE_REPO }}
           issue_number: ${{ github.event.client_payload.issue_number }}
-          provider: ppq
-          model: auto
-          token: ${{ secrets.PPQ_API_KEY }}
+          provider: openai
+          model: gpt-6.2-astra
+          auth: ${{ secrets.SUB_OAUTH_FRAGMENT }}
           prompt: ${{ steps.fetch-comment.outputs.prompt }}
           branch_name_template: "wip/pi-CnC${{ github.event.client_payload.issue_number }}-{timestamp}"
           export_session_html: true
