@@ -21,6 +21,10 @@ on:
   repository_dispatch:
     types: [epi]
 
+concurrency:
+  group: epi
+  cancel-in-progress: false
+
 # Fetching uses COMMENT_BRIDGE_TOKEN, and Pi uses GH_REPO_BOT_ACCESS_TOKEN.
 # Grant the built-in GITHUB_TOKEN no permissions rather than inheriting defaults.
 permissions: {}
