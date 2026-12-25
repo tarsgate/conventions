@@ -9,7 +9,12 @@
 #        not in this public file.
 #      GH_REPO_BOT_ACCESS_TOKEN and PPQ_API_KEY: the same secrets as pi.yml.
 #        The bot token must also be able to read and comment on private issues.
-# 3. As the PAT owner, post a new comment on a regular private issue with a line
+# 3. In Settings > Environments, create `epi` and add these environment secrets:
+#      SUB_OAUTH_FRAGMENT: Pi auth.json's openai entry for a dedicated CI login.
+#        Remove any repository copy so the job can't fall back to a stale token.
+#      EPI_SECRET_WRITE_TOKEN: a fine-grained PAT for this public repo only,
+#        with Environments: write; used only by the final step.
+# 4. As the PAT owner, post a new comment on a regular private issue with a line
 #    starting with `/pi ` (case-insensitive), e.g. `/pi test payload`.
 #    Pi receives the issue URL, title, description, and sanitized comment.
 #    This prompt and the response can appear in public logs and artifacts.
@@ -31,6 +36,8 @@ permissions: {}
 
 jobs:
   pi-agent:
+    # Environment secrets are read at job start, after the prior run's write-back.
+    environment: epi
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
@@ -110,8 +117,7 @@ jobs:
       - name: Run Pi agent
         id: pi-step
         if: steps.fetch-comment.outcome == 'success'
-        # last fork's HEAD (including OAuth token support)
-        uses: tarsgate/pi-coding-agent-action@066fe6aad3bb2e076fef10ced3442612b22a4baa
+        uses: tarsgate/pi-coding-agent-action@c3d9bee85cc55415b9d54415d78f33fdd80d5305
         with:
           github_token: ${{ secrets.GH_REPO_BOT_ACCESS_TOKEN }}
           target_repo: ${{ secrets.PRIVATE_REPO }}
@@ -140,3 +146,14 @@ jobs:
         with:
           name: pi-session-jsonl-${{ github.event.client_payload.issue_number }}
           path: ${{ steps.pi-step.outputs.session_jsonl_path }}
+
+      - name: Save refreshed Pi OAuth credential
+        if: ${{ always() && steps.authorize.outputs.authorized == 'true' && steps.pi-step.outputs.refreshed_auth_path != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.EPI_SECRET_WRITE_TOKEN }}
+          AUTH_FILE: ${{ steps.pi-step.outputs.refreshed_auth_path }}
+        run: |
+          set +x
+          trap 'rm --force -- "$AUTH_FILE"' EXIT
+          gh secret set SUB_OAUTH_FRAGMENT --env epi --repo "$GITHUB_REPOSITORY" < "$AUTH_FILE"
