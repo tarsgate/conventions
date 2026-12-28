@@ -743,6 +743,16 @@ allRemoteNames
         | ProcessResultState.Error _ -> false
         | _ -> true
 
+    // Git can only prune refs covered by the current fetch refspecs.
+    // A stale fork/fix would block the creation of fork/fix/sub.
+    if hasFetchRefspec then
+        Process
+            .ExecDefault(
+                sprintf "git -C %s remote prune %s" cloneDir.FullPath remoteName
+            )
+            .UnwrapDefault(throwWhenWarnings = false)
+        |> ignore<string>
+
     let maybeSetBranchesCmd =
         match existingBranches, hasFetchRefspec with
         | [], false -> None
