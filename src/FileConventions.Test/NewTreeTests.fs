@@ -98,3 +98,25 @@ type NewTreeTests() =
             let forkRefs = git "clone" "config --get-all remote.fork.fetch"
             Assert.That(forkRefs, Does.Not.Contain "release")
         )
+
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member self.SkipEmptyRemoteEvenWhenItIsTheOnlyRemote(onlyRemote: bool) =
+        WithClone(fun git newTree ->
+            git "." "init --bare empty" |> ignore<string>
+            git "clone" "remote add empty ../empty" |> ignore<string>
+
+            if onlyRemote then
+                git "clone" "remote remove origin" |> ignore<string>
+
+            newTree "topic"
+
+            let config = git "clone" "config --local --list"
+            Assert.That(config, Does.Not.Contain "remote.empty.fetch")
+            let branch = git "clone/topic" "branch --show-current"
+            Assert.That(branch, Is.EqualTo "topic")
+
+            if not onlyRemote then
+                let fetched = git "clone" "rev-parse --verify origin/main"
+                Assert.That(fetched, Is.EqualTo(git "source" "rev-parse main"))
+        )

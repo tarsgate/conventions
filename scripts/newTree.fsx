@@ -757,8 +757,7 @@ let branchesToTrack =
 let allRemoteNames =
     AllRemotes cloneDir |> Map.toSeq |> Seq.map fst |> Seq.toList
 
-allRemoteNames
-|> Seq.iter(fun remoteName ->
+let ConfigureFetch remoteName =
     let existingBranches =
         branchesToTrack
         |> List.choose(fun (remote, branch) ->
@@ -830,15 +829,25 @@ allRemoteNames
             .ExecDefault(setBranchesCmd)
             .UnwrapDefault(throwWhenWarnings = false)
         |> ignore<string>
-)
 
-// Fetch all remotes
-Process
-    .ExecDefault(
-        sprintf "git -C %s fetch --all --jobs=0 --prune" cloneDir.FullPath
-    )
-    .UnwrapDefault(throwWhenWarnings = false)
-|> ignore<string>
+    // Without a refspec Git falls back to fetching HEAD, which need not exist.
+    if List.isEmpty existingBranches then
+        None
+    else
+        Some remoteName
+
+match allRemoteNames |> List.choose ConfigureFetch with
+| [] -> ()
+| remotesToFetch ->
+    Process
+        .ExecDefault(
+            sprintf
+                "git -C %s fetch --multiple --jobs=0 --prune %s"
+                cloneDir.FullPath
+                (String.concat " " remotesToFetch)
+        )
+        .UnwrapDefault(throwWhenWarnings = false)
+    |> ignore<string>
 
 let absWorktreeDir =
     cloneDir.CombineDir(branchTargetInfo.SubFolderName, checkExistence = false)
