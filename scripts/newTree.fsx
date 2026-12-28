@@ -388,7 +388,51 @@ let GetCurrentHeadBranch(cloneDir: AbsDir) =
         .UnwrapDefault(throwWhenWarnings = false)
         .Trim()
 
+// Read the configuration directly: Git cannot resolve @{upstream} if a
+// previous run already dropped the corresponding fetch refspec.
+let GetBranchTrackingConfig(cloneDir: AbsDir) =
+    let result =
+        Process.ExecDefault(
+            sprintf
+                "git -C %s config --get-regexp ^branch[.].*[.](remote|merge)$"
+                cloneDir.FullPath,
+            echo = Echo.Off
+        )
+
+    match result.Result with
+    | ProcessResultState.Error(1, _) -> Map.empty // No matching settings.
+    | _ ->
+        result.UnwrapDefault()
+        |> Misc.CrossPlatformStringSplitInLines
+        |> Seq.choose(fun line ->
+            match line.Split(' ', 2) with
+            | [| key; value |] -> Some(key, value)
+            | _ -> None
+        )
+        |> Map.ofSeq
+
+let TryStripPrefix (prefix: string) (value: string) =
+    if value.StartsWith(prefix, StringComparison.Ordinal) then
+        Some(value.Substring prefix.Length)
+    else
+        None
+
 let GetExistingWorktreeBranches(cloneDir: AbsDir) =
+    let config = GetBranchTrackingConfig cloneDir
+    let headsPrefix = "refs/heads/"
+
+    let trackingBranch localBranch =
+        let remote = Map.tryFind $"branch.{localBranch}.remote" config
+
+        let merge =
+            Map.tryFind $"branch.{localBranch}.merge" config
+            |> Option.bind(TryStripPrefix headsPrefix)
+
+        match remote, merge with
+        | Some name, Some branch -> Some name, branch
+        // Worktrees created without an upstream still use the local name.
+        | _ -> None, localBranch
+
     let output =
         Process
             .ExecDefault(
@@ -398,17 +442,8 @@ let GetExistingWorktreeBranches(cloneDir: AbsDir) =
             .UnwrapDefault()
 
     Misc.CrossPlatformStringSplitInLines output
-    |> Seq.map(fun line -> line.Trim())
-    |> Seq.filter(fun trimmed -> not(String.IsNullOrEmpty trimmed))
-    |> Seq.choose(fun trimmed ->
-        let branchPrefix = "branch refs/heads/"
-
-        if trimmed.StartsWith branchPrefix then
-            Some(trimmed.Substring branchPrefix.Length)
-        else
-            None
-    )
-    |> Seq.distinct
+    |> Seq.choose(TryStripPrefix("branch " + headsPrefix))
+    |> Seq.map trackingBranch
     |> Seq.toList
 
 let ValidateDirIsClone(cloneDir: AbsDir) =
@@ -713,9 +748,11 @@ let branchesToTrack =
 
     let worktreeBranches = GetExistingWorktreeBranches cloneDir
 
-    (worktreeBranches @ [ headBranch; branchTargetInfo.Name ])
-    |> Seq.distinct
-    |> Seq.toList
+    worktreeBranches
+    @ [
+        None, headBranch
+        None, branchTargetInfo.Name
+    ]
 
 let allRemoteNames =
     AllRemotes cloneDir |> Map.toSeq |> Seq.map fst |> Seq.toList
@@ -724,6 +761,12 @@ allRemoteNames
 |> Seq.iter(fun remoteName ->
     let existingBranches =
         branchesToTrack
+        |> List.choose(fun (remote, branch) ->
+            match remote with
+            | Some name when name <> remoteName -> None
+            | _ -> Some branch
+        )
+        |> List.distinct
         |> List.filter(fun branch ->
             CheckRemoteBranchExists cloneDir branch remoteName
         )

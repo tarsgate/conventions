@@ -61,3 +61,40 @@ type NewTreeTests() =
 
             Assert.That(refs, Is.EqualTo "refs/remotes/fork/fix/sub")
         )
+
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member self.KeepDifferentlyNamedUpstreamOnItsOwnRemote(dropMapping: bool) =
+        WithClone(fun git newTree ->
+            git "source" "switch --create release" |> ignore<string>
+
+            git "clone" "remote set-branches --add origin release"
+            |> ignore<string>
+
+            git "clone" "fetch origin" |> ignore<string>
+
+            git "clone" "worktree add -b live --track live origin/release"
+            |> ignore<string>
+
+            if dropMapping then
+                git "clone" "remote set-branches origin main" |> ignore<string>
+
+            git "clone" "remote add fork ../source" |> ignore<string>
+
+            git "source" "commit --allow-empty --message=update"
+            |> ignore<string>
+
+            newTree "topic"
+
+            let upstream = git "clone/live" "rev-parse --abbrev-ref @{upstream}"
+            Assert.That(upstream, Is.EqualTo "origin/release")
+            let latest = git "source" "rev-parse release"
+
+            Assert.That(
+                git "clone/live" "rev-parse @{upstream}",
+                Is.EqualTo latest
+            )
+
+            let forkRefs = git "clone" "config --get-all remote.fork.fetch"
+            Assert.That(forkRefs, Does.Not.Contain "release")
+        )
