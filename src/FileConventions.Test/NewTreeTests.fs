@@ -43,6 +43,51 @@ type NewTreeTests() =
             root.Delete(true)
 
     [<Test>]
+    member self.NewBranchStartsAtFetchedTipWithoutMovingExistingWorktree() =
+        WithClone(fun git newTree ->
+            git "clone" "worktree add main main" |> ignore<string>
+
+            git "clone" "remote set-branches --add origin main"
+            |> ignore<string>
+
+            git "clone" "fetch origin" |> ignore<string>
+            let original = git "clone/main" "rev-parse HEAD"
+
+            git "source" "commit --allow-empty --message=latest"
+            |> ignore<string>
+
+            newTree "topic"
+
+            let latest = git "source" "rev-parse main"
+            let branch = git "clone/topic" "branch --show-current"
+            Assert.That(branch, Is.EqualTo "topic")
+            Assert.That(git "clone/topic" "rev-parse HEAD", Is.EqualTo latest)
+            Assert.That(git "clone/main" "rev-parse HEAD", Is.EqualTo original)
+
+            let upstream =
+                git "clone" "for-each-ref --format=%(upstream) refs/heads/topic"
+
+            Assert.That(upstream, Is.Empty)
+        )
+
+    [<Test>]
+    member self.NewBranchUsesCurrentDefaultOfPreferredRemote() =
+        WithClone(fun git newTree ->
+            git "." "clone --bare source fork" |> ignore<string>
+            git "clone" "remote rename origin upstream" |> ignore<string>
+            git "clone" "remote add origin ../fork" |> ignore<string>
+            git "source" "branch --move master" |> ignore<string>
+
+            git "source" "commit --allow-empty --message=latest"
+            |> ignore<string>
+
+            newTree "topic"
+
+            let latest = git "source" "rev-parse master"
+            Assert.That(git "clone/topic" "rev-parse HEAD", Is.EqualTo latest)
+        )
+
+    [<Test>]
     member self.PruneDeletedBranchBeforeFetchingNestedBranch() =
         WithClone(fun git newTree ->
             git "." "clone --bare source fork" |> ignore<string>

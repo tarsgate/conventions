@@ -169,6 +169,10 @@ type RemoteHeads =
         Branches: Collections.Generic.IReadOnlySet<string>
     }
 
+type WorktreeSource =
+    | ExistingBranch of remote: string
+    | NewBranch of startPoint: Option<string * string>
+
 let IsUrl(str: string) : bool =
     str.Contains("://")
     || str.StartsWith("git@", StringComparison.OrdinalIgnoreCase)
@@ -402,18 +406,15 @@ let TryStripPrefix (prefix: string) (value: string) =
     else
         None
 
-let GetRemoteHeads (cloneDir: AbsDir) remote includeDefault =
-    // --heads excludes HEAD, so ask for both explicitly for the input URL.
-    let query =
-        if includeDefault then
-            sprintf "--symref %s HEAD refs/heads/*" remote
-        else
-            sprintf "--heads %s" remote
-
+let GetRemoteHeads (cloneDir: AbsDir) remote =
+    // --heads excludes HEAD. Ask for both in the same round trip.
     let output =
         Process
             .ExecDefault(
-                sprintf "git -C %s ls-remote %s" cloneDir.FullPath query,
+                sprintf
+                    "git -C %s ls-remote --symref %s HEAD refs/heads/*"
+                    cloneDir.FullPath
+                    remote,
                 echo = Echo.Off
             )
             .UnwrapDefault()
@@ -427,15 +428,12 @@ let GetRemoteHeads (cloneDir: AbsDir) remote includeDefault =
         )
 
     let defaultBranch =
-        if includeDefault then
-            refs
-            |> Seq.tryPick(
-                function
-                | value, "HEAD" -> TryStripPrefix "ref: refs/heads/" value
-                | _ -> None
-            )
-        else
-            None
+        refs
+        |> Seq.tryPick(
+            function
+            | value, "HEAD" -> TryStripPrefix "ref: refs/heads/" value
+            | _ -> None
+        )
 
     let branches = refs |> Seq.choose(snd >> TryStripPrefix "refs/heads/")
 
@@ -669,11 +667,7 @@ let inputUrlRemote =
 
 // Query each remote once, after any clone, rename or remote add. Use this
 // same snapshot for the refspecs and for choosing the worktree's base.
-let remoteHeads =
-    remotes
-    |> Map.map(fun name _ ->
-        GetRemoteHeads cloneDir name (Some name = inputUrlRemote)
-    )
+let remoteHeads = remotes |> Map.map(fun name _ -> GetRemoteHeads cloneDir name)
 
 let headBranch =
     inputUrlRemote
@@ -685,10 +679,44 @@ let branchName =
 
 let branchFolderName = branchName.Replace('/', '-').Replace('\\', '-')
 
-let branchesToTrack =
-    let worktreeBranches = GetExistingWorktreeBranches cloneDir
+let worktreeSource =
+    let priority(name, _) =
+        match name with
+        | _ when Some name = inputUrlRemote -> 0
+        | "upstream" -> 1
+        | "origin" -> 2
+        | _ when name.EndsWith("Fork", StringComparison.OrdinalIgnoreCase) -> 4
+        | _ -> 3
 
-    worktreeBranches @ [ None, headBranch; None, branchName ]
+    let preferredRemotes = remoteHeads |> Map.toList |> List.sortBy priority
+
+    let tryFindBranch selectBranch =
+        preferredRemotes
+        |> List.tryPick(fun (remote, heads) ->
+            let branch = selectBranch heads
+
+            if heads.Branches.Contains branch then
+                Some(remote, branch)
+            else
+                None
+        )
+
+    // An exact match on any remote takes precedence over creating a branch.
+    match tryFindBranch(fun _ -> branchName) with
+    | Some(remote, _) -> ExistingBranch remote
+    | None ->
+        tryFindBranch(fun heads -> defaultArg heads.DefaultBranch headBranch)
+        |> NewBranch
+
+let branchesToTrack =
+    [
+        yield! GetExistingWorktreeBranches cloneDir
+        None, headBranch
+        match worktreeSource with
+        | ExistingBranch _ -> None, branchName
+        | NewBranch(Some(remote, branch)) -> Some remote, branch
+        | NewBranch None -> ()
+    ]
 
 let ConfigureFetch(remoteName, heads) =
     let existingBranches =
@@ -783,50 +811,36 @@ match remoteHeads |> Map.toList |> List.choose ConfigureFetch with
 let absWorktreeDir =
     cloneDir.CombineDir(branchFolderName, checkExistence = false)
 
-let preferredRemote =
-    let remotesWithBranch =
-        remoteHeads
-        |> Map.toList
-        |> List.choose(fun (name, heads) ->
-            if heads.Branches.Contains branchName then
-                Some name
-            else
-                None
-        )
-
-    // Prefer the input URL, then upstream/origin, then non-fork remotes.
-    let tryRemote name =
-        remotesWithBranch |> List.tryFind((=) name)
-
-    inputUrlRemote
-    |> Option.bind tryRemote
-    |> Option.orElseWith(fun () -> tryRemote "upstream")
-    |> Option.orElseWith(fun () -> tryRemote "origin")
-    |> Option.orElseWith(fun () ->
-        remotesWithBranch
-        |> List.tryFind(fun name ->
-            not(name.EndsWith("Fork", StringComparison.OrdinalIgnoreCase))
-        )
-    )
-    |> Option.orElse(List.tryHead remotesWithBranch)
-
-let gitWorktreeAddArgs =
-    match preferredRemote with
-    | Some remote ->
-        sprintf "%s %s/%s" absWorktreeDir.FullPath remote branchName
-    | None -> sprintf "-b %s %s" branchName absWorktreeDir.FullPath
+let worktreeAddCmd =
+    match worktreeSource with
+    | ExistingBranch remote ->
+        sprintf
+            "worktree add %s %s/%s"
+            absWorktreeDir.FullPath
+            remote
+            branchName
+    | NewBranch(Some(remote, branch)) ->
+        // Fetch updates the remote-tracking ref, not the bare clone's HEAD.
+        // Use that tip without making the base the new branch's upstream.
+        sprintf
+            "worktree add -b %s --no-track %s refs/remotes/%s/%s"
+            branchName
+            absWorktreeDir.FullPath
+            remote
+            branch
+    | NewBranch None ->
+        sprintf "worktree add -b %s %s" branchName absWorktreeDir.FullPath
 
 Process
-    .ExecDefault(
-        sprintf "git -C %s worktree add %s" cloneDir.FullPath gitWorktreeAddArgs
-    )
+    .ExecDefault(sprintf "git -C %s %s" cloneDir.FullPath worktreeAddCmd)
     .UnwrapDefault(throwWhenWarnings = false)
 |> ignore<string>
 
 // If branch already existed, worktree was created from a remote tracking ref
 // and is in detached HEAD state; create or reset the local branch to HEAD
 // (which is the latest remote tracking ref), then switch to it
-if Option.isSome preferredRemote then
+match worktreeSource with
+| ExistingBranch _ ->
     let worktreeDir = cloneDir.CombineDir(branchFolderName)
 
     let fullCmd =
@@ -844,7 +858,7 @@ if Option.isSome preferredRemote then
             branchName
             initialState.RepoAndFolderName
     )
-else
+| NewBranch _ ->
     Console.WriteLine(
         sprintf
             "Successfully created worktree '%s' from base branch of repo '%s'"
