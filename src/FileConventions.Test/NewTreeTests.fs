@@ -120,3 +120,24 @@ type NewTreeTests() =
                 let fetched = git "clone" "rev-parse --verify origin/main"
                 Assert.That(fetched, Is.EqualTo(git "source" "rev-parse main"))
         )
+
+    [<Test>]
+    member self.ChoosePreferredRemoteOnlyForExactBranchNames() =
+        WithClone(fun git newTree ->
+            git "source" "branch topic" |> ignore<string>
+            git "source" "branch other/topic" |> ignore<string>
+            git "." "clone --bare source upstream" |> ignore<string>
+            git "upstream" "branch --delete topic" |> ignore<string>
+            git "clone" "remote add upstream ../upstream" |> ignore<string>
+            git "source" "switch topic" |> ignore<string>
+
+            git "source" "commit --allow-empty --message=latest"
+            |> ignore<string>
+
+            newTree "topic"
+
+            let expected = git "source" "rev-parse topic"
+            Assert.That(git "clone/topic" "rev-parse HEAD", Is.EqualTo expected)
+            let refs = git "clone" "config --get-all remote.upstream.fetch"
+            Assert.That(refs, Does.Not.Contain "topic")
+        )

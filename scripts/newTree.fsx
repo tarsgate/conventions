@@ -153,7 +153,7 @@ let errPrNotFoundOrUnauthorized =
      "Failed to fetch PR data from GitHub API: unauthorized or PR not found (is the repository private?)")
 
 type ArgType =
-    | Url of fullUrl: string * owner: string * headBranch: string
+    | Url of fullUrl: string * owner: string
     | FolderName
 
 type InitialState =
@@ -163,11 +163,10 @@ type InitialState =
         AlreadyCloned: bool
     }
 
-type BranchTargetInfo =
+type RemoteHeads =
     {
-        Name: string
-        ExistsAlready: bool
-        SubFolderName: string
+        DefaultBranch: Option<string>
+        Branches: Collections.Generic.IReadOnlySet<string>
     }
 
 let IsUrl(str: string) : bool =
@@ -324,29 +323,6 @@ let ResolvePrUrl(prUrl: string) : string * string =
     headRepoUrl, headBranch
 
 
-// Determine branch existence via ls-remote against a single remote target (name or URL)
-let CheckRemoteBranchExists (cloneDir: AbsDir) branchName remote =
-    let branchRef = "refs/heads/" + branchName
-
-    let output =
-        Process
-            .ExecDefault(
-                sprintf
-                    "git -C %s ls-remote --heads %s %s"
-                    cloneDir.FullPath
-                    remote
-                    branchRef,
-                echo = Echo.Off
-            )
-            .UnwrapDefault()
-            .Trim()
-
-    // ls-remote patterns match ref suffixes, not necessarily exact branch names.
-    Misc.CrossPlatformStringSplitInLines output
-    |> Seq.exists(fun line ->
-        line.EndsWith("\t" + branchRef, StringComparison.Ordinal)
-    )
-
 let AllRemotes(cloneDir: AbsDir) =
     if not cloneDir.Exists then
         failwithf
@@ -378,6 +354,15 @@ let AllRemotes(cloneDir: AbsDir) =
     )
     |> Seq.distinctBy fst
     |> Map.ofSeq
+
+let TryFindRemote (remotes: Map<string, string>) (fullUrl: string) =
+    remotes
+    |> Map.tryPick(fun name url ->
+        if url.Contains fullUrl then
+            Some name
+        else
+            None
+    )
 
 let GetCurrentHeadBranch(cloneDir: AbsDir) =
     Process
@@ -416,6 +401,48 @@ let TryStripPrefix (prefix: string) (value: string) =
         Some(value.Substring prefix.Length)
     else
         None
+
+let GetRemoteHeads (cloneDir: AbsDir) remote includeDefault =
+    // --heads excludes HEAD, so ask for both explicitly for the input URL.
+    let query =
+        if includeDefault then
+            sprintf "--symref %s HEAD refs/heads/*" remote
+        else
+            sprintf "--heads %s" remote
+
+    let output =
+        Process
+            .ExecDefault(
+                sprintf "git -C %s ls-remote %s" cloneDir.FullPath query,
+                echo = Echo.Off
+            )
+            .UnwrapDefault()
+
+    let refs =
+        Misc.CrossPlatformStringSplitInLines output
+        |> Seq.choose(fun line ->
+            match line.Split('\t') with
+            | [| value; name |] -> Some(value, name)
+            | _ -> None
+        )
+
+    let defaultBranch =
+        if includeDefault then
+            refs
+            |> Seq.tryPick(
+                function
+                | value, "HEAD" -> TryStripPrefix "ref: refs/heads/" value
+                | _ -> None
+            )
+        else
+            None
+
+    let branches = refs |> Seq.choose(snd >> TryStripPrefix "refs/heads/")
+
+    {
+        DefaultBranch = defaultBranch
+        Branches = branches.ToHashSet(StringComparer.Ordinal)
+    }
 
 let GetExistingWorktreeBranches(cloneDir: AbsDir) =
     let config = GetBranchTrackingConfig cloneDir
@@ -477,138 +504,48 @@ let resolvedArgs =
     else
         rawArgs
 
-let (initialState, branchTargetInfo): (InitialState * BranchTargetInfo) =
-    let args = resolvedArgs
+let initialState =
+    let firstArg = resolvedArgs.[0]
 
-    if args.Length < 1 || args.Length > 2 then
-        let exitCode, errMsg = errUsage
-        Console.Error.WriteLine errMsg
-        Environment.Exit exitCode
+    if IsUrl firstArg then
+        let owner, repoAndFolderName = ExtractGhOwnerAndRepoNameFromUrl firstArg
 
-    let firstArg = args.[0]
+        let cloneDir =
+            initialDir.CombineDir(repoAndFolderName, checkExistence = false)
 
-    let maybeBranchName =
-        if args.Length = 2 then
-            Some args.[1]
-        else
-            None
+        let existing = cloneDir.Exists
 
-    let firstArgIsUrl = IsUrl firstArg
-
-    let alreadyCloned, argType, repoAndFolderName, defaultBranchName =
-        if firstArgIsUrl then
-            let owner, repoAndFolderName =
-                ExtractGhOwnerAndRepoNameFromUrl firstArg
-
-            let cloneDir =
-                initialDir.CombineDir(repoAndFolderName, checkExistence = false)
-
-            let existing = cloneDir.Exists
-
-            if existing then
-                ValidateDirIsClone cloneDir
-
-            if not existing then
-                cloneDir.Create()
-
-            let headBranch =
-                // the split game below is meant to extract "master" from this example output:
-                //     ref: refs/heads/master\tHEAD
-                //     d2f140d0d...\tHEAD
-                Process
-                    .ExecDefault(
-                        sprintf "git ls-remote --symref %s HEAD" firstArg,
-                        echo = Echo.Off
-                    )
-                    .UnwrapDefault()
-                    .Trim()
-                    // FIXME: this parsing logic would be broken in case there's a head branch with a slash in its name,
-                    //        but that would be a very weird naming for a head branch, so let's consider this an edge case
-                    .Split(
-                        '/'
-                    )
-                    .Last()
-                    .Split('\t')
-                    .First()
-
-            existing,
-            Url(firstArg, owner, headBranch),
-            repoAndFolderName,
-            headBranch
-        else
-            let cloneDir =
-                initialDir.CombineDir(firstArg, checkExistence = false)
-
-            if not cloneDir.Exists then
-                let exitCode, errMsg =
-                    ErrDirectoryDoesNotExist cloneDir.FullPath
-
-                Console.Error.WriteLine errMsg
-
-                Environment.Exit exitCode
-
+        if existing then
             ValidateDirIsClone cloneDir
+        else
+            cloneDir.Create()
 
-            true, FolderName, firstArg, GetCurrentHeadBranch cloneDir
-
-    let branchName =
-        match maybeBranchName with
-        | Some name -> name
-        | None -> defaultBranchName
-
-    // Sanitize branch name for use as a folder name by replacing slashes/backslashes with dashes
-    let branchFolderName = branchName.Replace('/', '-').Replace('\\', '-')
-
-    let initialState =
         {
             RepoAndFolderName = repoAndFolderName
-            ArgType = argType
-            AlreadyCloned = alreadyCloned
+            ArgType = Url(firstArg, owner)
+            AlreadyCloned = existing
         }
+    else
+        let cloneDir = initialDir.CombineDir(firstArg, checkExistence = false)
 
-    let cloneDir = initialDir.CombineDir(repoAndFolderName)
+        if not cloneDir.Exists then
+            let exitCode, errMsg = ErrDirectoryDoesNotExist cloneDir.FullPath
+            Console.Error.WriteLine errMsg
+            Environment.Exit exitCode
 
-    let branchExists =
-        let existsOnConfiguredRemotes() =
-            AllRemotes cloneDir
-            |> Map.toSeq
-            |> Seq.map fst
-            |> Seq.exists(CheckRemoteBranchExists cloneDir branchName)
+        ValidateDirIsClone cloneDir
 
-        match initialState with
-        | {
-              ArgType = Url(fullUrl, _owner, _headBranch)
-              AlreadyCloned = false
-          } -> CheckRemoteBranchExists cloneDir branchName fullUrl
-        | {
-              ArgType = Url(fullUrl, _owner, _headBranch)
-              AlreadyCloned = true
-          } ->
-            CheckRemoteBranchExists cloneDir branchName fullUrl
-            || existsOnConfiguredRemotes()
-        | {
-              ArgType = FolderName
-              AlreadyCloned = true
-          } -> existsOnConfiguredRemotes()
-        | {
-              ArgType = FolderName
-              AlreadyCloned = false
-          } -> false
-
-    let branchTargetInfo =
         {
-            Name = branchName
-            SubFolderName = branchFolderName
-            ExistsAlready = branchExists
+            RepoAndFolderName = firstArg
+            ArgType = FolderName
+            AlreadyCloned = true
         }
-
-    initialState, branchTargetInfo
 
 let cloneDir = initialDir.CombineDir(initialState.RepoAndFolderName)
 
 match initialState with
 | {
-      ArgType = Url(fullUrl, owner, _headBranch)
+      ArgType = Url(fullUrl, owner)
       AlreadyCloned = false
       RepoAndFolderName = repoAndFolderName
   } ->
@@ -664,20 +601,13 @@ match initialState with
                 |> ignore<string>
 
 | {
-      ArgType = Url(fullUrl, owner, _headBranch)
+      ArgType = Url(fullUrl, owner)
       AlreadyCloned = true
       RepoAndFolderName = repoAndFolderName
   } ->
-    let maybeFoundRemote =
-        AllRemotes cloneDir
-        |> Map.tryPick(fun name url ->
-            if url.Contains fullUrl then
-                Some name
-            else
-                None
-        )
+    let remoteMap = AllRemotes cloneDir
 
-    match maybeFoundRemote with
+    match TryFindRemote remoteMap fullUrl with
     | Some _ -> ()
     | None ->
         let newRemoteName =
@@ -694,8 +624,6 @@ match initialState with
                 Console.Error.WriteLine errMsg
                 Environment.Exit exitCode
                 failwith <| "Unreachable because of: " + errMsg
-
-            let remoteMap = AllRemotes cloneDir
 
             match CheckIsGitHubFork owner repoAndFolderName with
             | Some false ->
@@ -732,32 +660,37 @@ match initialState with
         |> ignore<string>
 | _ -> ()
 
-// Collect all branches that should be tracked:
-// branches used by existing worktrees, the head branch, and the target branch.
-// Then reset each remote's branch tracking to only the branches that still
-// exist on that remote, removing stale entries that would cause fetch failures.
-let branchesToTrack =
-    let headBranch =
-        match initialState with
-        | {
-              ArgType = Url(_fullUrl, _owner, headBranch)
-              AlreadyCloned = _
-              RepoAndFolderName = _
-          } -> headBranch
-        | _ -> GetCurrentHeadBranch cloneDir
+let remotes = AllRemotes cloneDir
 
+let inputUrlRemote =
+    match initialState.ArgType with
+    | Url(fullUrl, _) -> TryFindRemote remotes fullUrl
+    | FolderName -> None
+
+// Query each remote once, after any clone, rename or remote add. Use this
+// same snapshot for the refspecs and for choosing the worktree's base.
+let remoteHeads =
+    remotes
+    |> Map.map(fun name _ ->
+        GetRemoteHeads cloneDir name (Some name = inputUrlRemote)
+    )
+
+let headBranch =
+    inputUrlRemote
+    |> Option.bind(fun name -> remoteHeads.[name].DefaultBranch)
+    |> Option.defaultWith(fun () -> GetCurrentHeadBranch cloneDir)
+
+let branchName =
+    resolvedArgs |> List.tryItem 1 |> Option.defaultValue headBranch
+
+let branchFolderName = branchName.Replace('/', '-').Replace('\\', '-')
+
+let branchesToTrack =
     let worktreeBranches = GetExistingWorktreeBranches cloneDir
 
-    worktreeBranches
-    @ [
-        None, headBranch
-        None, branchTargetInfo.Name
-    ]
+    worktreeBranches @ [ None, headBranch; None, branchName ]
 
-let allRemoteNames =
-    AllRemotes cloneDir |> Map.toSeq |> Seq.map fst |> Seq.toList
-
-let ConfigureFetch remoteName =
+let ConfigureFetch(remoteName, heads) =
     let existingBranches =
         branchesToTrack
         |> List.choose(fun (remote, branch) ->
@@ -766,9 +699,7 @@ let ConfigureFetch remoteName =
             | _ -> Some branch
         )
         |> List.distinct
-        |> List.filter(fun branch ->
-            CheckRemoteBranchExists cloneDir branch remoteName
-        )
+        |> List.filter heads.Branches.Contains
 
     let hasFetchRefspec =
         match
@@ -836,7 +767,7 @@ let ConfigureFetch remoteName =
     else
         Some remoteName
 
-match allRemoteNames |> List.choose ConfigureFetch with
+match remoteHeads |> Map.toList |> List.choose ConfigureFetch with
 | [] -> ()
 | remotesToFetch ->
     Process
@@ -850,85 +781,40 @@ match allRemoteNames |> List.choose ConfigureFetch with
     |> ignore<string>
 
 let absWorktreeDir =
-    cloneDir.CombineDir(branchTargetInfo.SubFolderName, checkExistence = false)
+    cloneDir.CombineDir(branchFolderName, checkExistence = false)
+
+let preferredRemote =
+    let remotesWithBranch =
+        remoteHeads
+        |> Map.toList
+        |> List.choose(fun (name, heads) ->
+            if heads.Branches.Contains branchName then
+                Some name
+            else
+                None
+        )
+
+    // Prefer the input URL, then upstream/origin, then non-fork remotes.
+    let tryRemote name =
+        remotesWithBranch |> List.tryFind((=) name)
+
+    inputUrlRemote
+    |> Option.bind tryRemote
+    |> Option.orElseWith(fun () -> tryRemote "upstream")
+    |> Option.orElseWith(fun () -> tryRemote "origin")
+    |> Option.orElseWith(fun () ->
+        remotesWithBranch
+        |> List.tryFind(fun name ->
+            not(name.EndsWith("Fork", StringComparison.OrdinalIgnoreCase))
+        )
+    )
+    |> Option.orElse(List.tryHead remotesWithBranch)
 
 let gitWorktreeAddArgs =
-    if branchTargetInfo.ExistsAlready then
-        // Use remote tracking ref to avoid ambiguity when multiple remotes have the same branch
-        let allRemoteNames =
-            AllRemotes cloneDir |> Map.toSeq |> Seq.map fst |> Seq.toList
-
-        let remotesWithBranch =
-            allRemoteNames
-            |> List.filter(fun remoteName ->
-                CheckRemoteBranchExists
-                    cloneDir
-                    branchTargetInfo.Name
-                    remoteName
-            )
-
-        // Prefer: input-URL remote > upstream/origin > non-fork remotes
-        // TODO: improve this heuristic — consider checking which branch has more commits,
-        // or which branch's latest commit is more recent
-        let preferredRemote =
-            match remotesWithBranch with
-            | [] -> None // fallback
-            | singleRemote :: [] -> Some singleRemote
-            | _multipleRemotes ->
-                // Determine which remote corresponds to the input URL (if first arg was a URL)
-                let inputUrlRemote =
-                    match initialState with
-                    | {
-                          ArgType = Url(fullUrl, _, _)
-                      } ->
-                        AllRemotes cloneDir
-                        |> Map.tryPick(fun name url ->
-                            if url.Contains fullUrl then
-                                Some name
-                            else
-                                None
-                        )
-                    | _ -> None
-
-                let fromInputUrl =
-                    inputUrlRemote
-                    |> Option.bind(fun urlRemote ->
-                        remotesWithBranch
-                        |> List.tryFind(fun name -> name = urlRemote)
-                    )
-
-                fromInputUrl
-                |> Option.orElseWith(fun () ->
-                    remotesWithBranch
-                    |> List.tryFind(fun name -> name = "upstream")
-                )
-                |> Option.orElseWith(fun () ->
-                    remotesWithBranch
-                    |> List.tryFind(fun name -> name = "origin")
-                )
-                |> Option.orElseWith(fun () ->
-                    remotesWithBranch
-                    |> List.tryFind(fun name ->
-                        not(
-                            name.EndsWith(
-                                "Fork",
-                                StringComparison.OrdinalIgnoreCase
-                            )
-                        )
-                    )
-                )
-                |> Option.orElse(List.tryHead remotesWithBranch)
-
-        match preferredRemote with
-        | Some remote ->
-            sprintf
-                "%s %s/%s"
-                absWorktreeDir.FullPath
-                remote
-                branchTargetInfo.Name
-        | None -> sprintf "%s %s" absWorktreeDir.FullPath branchTargetInfo.Name
-    else
-        sprintf "-b %s %s" branchTargetInfo.Name absWorktreeDir.FullPath
+    match preferredRemote with
+    | Some remote ->
+        sprintf "%s %s/%s" absWorktreeDir.FullPath remote branchName
+    | None -> sprintf "-b %s %s" branchName absWorktreeDir.FullPath
 
 Process
     .ExecDefault(
@@ -940,14 +826,11 @@ Process
 // If branch already existed, worktree was created from a remote tracking ref
 // and is in detached HEAD state; create or reset the local branch to HEAD
 // (which is the latest remote tracking ref), then switch to it
-if branchTargetInfo.ExistsAlready then
-    let worktreeDir = cloneDir.CombineDir(branchTargetInfo.SubFolderName)
+if Option.isSome preferredRemote then
+    let worktreeDir = cloneDir.CombineDir(branchFolderName)
 
     let fullCmd =
-        sprintf
-            "git -C %s checkout -B %s"
-            worktreeDir.FullPath
-            branchTargetInfo.Name
+        sprintf "git -C %s checkout -B %s" worktreeDir.FullPath branchName
 
     Process
         .ExecDefault(fullCmd)
@@ -957,14 +840,14 @@ if branchTargetInfo.ExistsAlready then
     Console.WriteLine(
         sprintf
             "Successfully created worktree '%s' from branch '%s' of repo '%s'"
-            branchTargetInfo.SubFolderName
-            branchTargetInfo.Name
+            branchFolderName
+            branchName
             initialState.RepoAndFolderName
     )
 else
     Console.WriteLine(
         sprintf
             "Successfully created worktree '%s' from base branch of repo '%s'"
-            branchTargetInfo.SubFolderName
+            branchFolderName
             initialState.RepoAndFolderName
     )
