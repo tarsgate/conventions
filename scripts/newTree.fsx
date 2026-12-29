@@ -529,9 +529,11 @@ if rawArgs.Length < 1 || rawArgs.Length > 2 then
     Console.Error.WriteLine errMsg
     Environment.Exit exitCode
 
+let isPrUrl = IsGitHubPullRequestUrl rawArgs.[0]
+
 // If single arg is a PR URL, resolve it to repo URL + branch before proceeding
 let resolvedArgs =
-    if IsGitHubPullRequestUrl rawArgs.[0] then
+    if isPrUrl then
         if rawArgs.Length = 2 then
             let exitCode, errMsg = errPrAlreadyEncodesBranchName
             Console.Error.WriteLine errMsg
@@ -705,9 +707,25 @@ let inputUrlRemote =
     | Url(fullUrl, _) -> TryFindRemote remotes fullUrl
     | FolderName -> None
 
-// Query each remote once, after any clone, rename or remote add. Use this
-// same snapshot for the refspecs and for choosing the worktree's base.
-let remoteHeads = remotes |> Map.map(fun name _ -> GetRemoteHeads cloneDir name)
+// A PR already identifies the source. Filter before ls-remote so unrelated
+// forks are neither contacted nor reconfigured by ConfigureFetch.
+let remotesToQuery =
+    if isPrUrl then
+        let primaryRemote =
+            if Map.containsKey "upstream" remotes then
+                "upstream"
+            else
+                "origin"
+
+        remotes
+        |> Map.filter(fun name _ ->
+            Some name = inputUrlRemote || name = primaryRemote
+        )
+    else
+        remotes
+
+let remoteHeads =
+    remotesToQuery |> Map.map(fun name _ -> GetRemoteHeads cloneDir name)
 
 let headBranch =
     inputUrlRemote
@@ -773,7 +791,12 @@ let branchesToTrack =
             tree.TrackingBranch
         for remote, branch in mergeTargets do
             Some remote, branch
-        None, headBranch
+        if isPrUrl then
+            // The fork and the primary remote can have different defaults.
+            for KeyValue(remote, heads) in remoteHeads do
+                Some remote, defaultArg heads.DefaultBranch headBranch
+        else
+            None, headBranch
         match worktreeSource with
         | ExistingBranch _ -> None, branchName
         | NewBranch(Some(remote, branch)) -> Some remote, branch
