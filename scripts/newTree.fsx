@@ -70,10 +70,12 @@ type AbsDir(dirInfo: System.IO.DirectoryInfo, ?checkExistence: bool) =
 
     member self.PathlessName = dirInfo.Name
 
-    member self.FullPath =
-        let path = dirInfo.FullName
+    member self.UnquotedFullPath = dirInfo.FullName
 
-        if path.Contains(" ") then
+    member self.FullPath =
+        let path = self.UnquotedFullPath
+
+        if path |> Seq.exists Char.IsWhiteSpace then
             "\"" + path + "\""
         else
             path
@@ -167,6 +169,18 @@ type RemoteHeads =
     {
         DefaultBranch: Option<string>
         Branches: Collections.Generic.IReadOnlySet<string>
+    }
+
+type Worktree =
+    {
+        Dir: AbsDir
+        Branch: string
+        Head: string
+        // A local branch can track a different name, e.g. live tracks
+        // (Some "origin", "release"). Without an upstream, (None, "topic")
+        // means to look for the local name "topic" on every remote.
+        TrackingBranch: Option<string> * string
+        Locked: bool
     }
 
 type WorktreeSource =
@@ -442,7 +456,7 @@ let GetRemoteHeads (cloneDir: AbsDir) remote =
         Branches = branches.ToHashSet(StringComparer.Ordinal)
     }
 
-let GetExistingWorktreeBranches(cloneDir: AbsDir) =
+let GetExistingWorktrees(cloneDir: AbsDir) =
     let config = GetBranchTrackingConfig cloneDir
     let headsPrefix = "refs/heads/"
 
@@ -461,14 +475,40 @@ let GetExistingWorktreeBranches(cloneDir: AbsDir) =
     let output =
         Process
             .ExecDefault(
-                sprintf "git -C %s worktree list --porcelain" cloneDir.FullPath,
+                sprintf
+                    "git -C %s worktree list --porcelain -z"
+                    cloneDir.FullPath,
                 echo = Echo.Off
             )
             .UnwrapDefault()
 
-    Misc.CrossPlatformStringSplitInLines output
-    |> Seq.choose(TryStripPrefix("branch " + headsPrefix))
-    |> Seq.map trackingBranch
+    // Git separates fields with one NUL and worktrees with two.
+    let fieldSeparator = '\000'
+    let entrySeparator = String(fieldSeparator, 2)
+
+    output.Split(entrySeparator, StringSplitOptions.RemoveEmptyEntries)
+    |> Seq.choose(fun entry ->
+        let fields = entry.Split fieldSeparator
+
+        let field prefix =
+            fields |> Array.tryPick(TryStripPrefix prefix)
+
+        match field "worktree ", field "HEAD ", field("branch " + headsPrefix)
+            with
+        | Some path, Some head, Some branch ->
+            Some
+                {
+                    // Git also lists worktrees whose directories are gone.
+                    Dir = AbsDir(path, checkExistence = false)
+                    Branch = branch
+                    Head = head
+                    TrackingBranch = trackingBranch branch
+                    Locked =
+                        fields
+                        |> Array.exists(fun field -> field.StartsWith "locked")
+                }
+        | _ -> None // Bare repository or detached HEAD.
+    )
     |> Seq.toList
 
 let ValidateDirIsClone(cloneDir: AbsDir) =
@@ -708,9 +748,31 @@ let worktreeSource =
         tryFindBranch(fun heads -> defaultArg heads.DefaultBranch headBranch)
         |> NewBranch
 
+let mainBranches = [ "main"; "master"; "trunk"; "stable" ]
+
+// A fork's main branch may contain changes not merged upstream. The
+// requested URL affects where we check out a branch, not what counts as merged.
+let mergeTargets =
+    let targets remote =
+        match Map.tryFind remote remoteHeads with
+        | None -> List.Empty
+        | Some heads ->
+            mainBranches
+            |> List.filter heads.Branches.Contains
+            |> List.map(fun branch -> remote, branch)
+
+    match targets "upstream" with
+    | [] -> targets "origin"
+    | upstream -> upstream
+
+let existingWorktrees = GetExistingWorktrees cloneDir
+
 let branchesToTrack =
     [
-        yield! GetExistingWorktreeBranches cloneDir
+        for tree in existingWorktrees do
+            tree.TrackingBranch
+        for remote, branch in mergeTargets do
+            Some remote, branch
         None, headBranch
         match worktreeSource with
         | ExistingBranch _ -> None, branchName
@@ -718,16 +780,17 @@ let branchesToTrack =
         | NewBranch None -> ()
     ]
 
+let TryGetFetchBranch remoteName (heads: RemoteHeads) (remote, branch) =
+    match remote with
+    | Some name when name <> remoteName -> None
+    | _ when heads.Branches.Contains branch -> Some branch
+    | _ -> None
+
 let ConfigureFetch(remoteName, heads) =
     let existingBranches =
         branchesToTrack
-        |> List.choose(fun (remote, branch) ->
-            match remote with
-            | Some name when name <> remoteName -> None
-            | _ -> Some branch
-        )
+        |> List.choose(TryGetFetchBranch remoteName heads)
         |> List.distinct
-        |> List.filter heads.Branches.Contains
 
     let hasFetchRefspec =
         match
@@ -807,6 +870,91 @@ match remoteHeads |> Map.toList |> List.choose ConfigureFetch with
         )
         .UnwrapDefault(throwWhenWarnings = false)
     |> ignore<string>
+
+let GetMergedRefs() =
+    // Repeated --merged filters select commits reachable from any tip.
+    let filters =
+        mergeTargets
+        |> List.map(fun (remote, branch) ->
+            $"--merged=refs/remotes/{remote}/{branch}"
+        )
+        |> String.concat " "
+
+    let output =
+        Process
+            .ExecDefault(
+                sprintf
+                    "git -C %s for-each-ref %s --format=%%(refname) refs/heads refs/remotes"
+                    cloneDir.FullPath
+                    filters,
+                echo = Echo.Off
+            )
+            .UnwrapDefault()
+
+    Misc.CrossPlatformStringSplitInLines output |> Set.ofSeq
+
+let TryRemoveWorktree(tree: Worktree) =
+    // The checkout may have changed during the fetch. Verify the branch
+    // and check for local files, even those hidden by the user's settings.
+    let isClean output =
+        let lines = Misc.CrossPlatformStringSplitInLines output
+
+        Seq.contains $"# branch.head {tree.Branch}" lines
+        && Seq.contains $"# branch.oid {tree.Head}" lines
+        && Seq.forall (fun (line: string) -> line.StartsWith "# ") lines
+
+    let status =
+        Process.ExecDefault(
+            $"git -C {tree.Dir.FullPath} status --porcelain=v2 --branch --no-ahead-behind --ignored --untracked-files=normal",
+            echo = Echo.Off
+        )
+
+    match status.Result with
+    | ProcessResultState.Success output when isClean output ->
+        let removal =
+            Process.ExecDefault(
+                $"git -C {cloneDir.FullPath} worktree remove {tree.Dir.FullPath}"
+            )
+
+        match removal.Result with
+        | ProcessResultState.Error _ ->
+            Console.Error.WriteLine
+                $"Could not remove worktree '{tree.Dir.UnquotedFullPath}'."
+        | _ -> ()
+    | _ ->
+        Console.WriteLine
+            $"Keeping worktree '{tree.Dir.UnquotedFullPath}': could not confirm a clean checkout of '{tree.Branch}'."
+
+if not mergeTargets.IsEmpty && not existingWorktrees.IsEmpty then
+    let mergedRefs = GetMergedRefs()
+
+    let isMerged tree =
+        // A stale local checkout can be merged even though its tracked
+        // branch has new work. Only check remote refs that still exist.
+        let trackingBranchMerged remote heads =
+            match TryGetFetchBranch remote heads tree.TrackingBranch with
+            | Some branch ->
+                mergedRefs.Contains $"refs/remotes/{remote}/{branch}"
+            | None -> true
+
+        mergedRefs.Contains $"refs/heads/{tree.Branch}"
+        && Map.forall trackingBranchMerged remoteHeads
+
+    let separator = string System.IO.Path.DirectorySeparatorChar
+    let currentDir = initialDir.UnquotedFullPath + separator
+
+    for tree in existingWorktrees do
+        let path = tree.Dir.UnquotedFullPath + separator
+
+        if not tree.Locked
+           && tree.Dir.Exists
+           && not(mainBranches |> List.contains tree.Branch)
+           && not(
+               currentDir.StartsWith(path, StringComparison.OrdinalIgnoreCase)
+           )
+           && not(path.Contains '"')
+           && isMerged tree then
+            TryRemoveWorktree tree
 
 let absWorktreeDir =
     cloneDir.CombineDir(branchFolderName, checkExistence = false)

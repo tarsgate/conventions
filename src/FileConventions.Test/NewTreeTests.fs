@@ -87,6 +87,140 @@ type NewTreeTests() =
             Assert.That(git "clone/topic" "rev-parse HEAD", Is.EqualTo latest)
         )
 
+    [<TestCase("main")>]
+    [<TestCase("master")>]
+    [<TestCase("trunk")>]
+    [<TestCase("stable")>]
+    member self.RemoveMergedWorktreesBeforeReusingTheirPaths(target: string) =
+        WithClone(fun git newTree ->
+            git "clone" "remote set-branches --add origin main"
+            |> ignore<string>
+
+            git "clone" "fetch origin" |> ignore<string>
+            git "source" "switch --create feature/done" |> ignore<string>
+            git "source" "commit --allow-empty --message=done" |> ignore<string>
+
+            git "clone" "fetch origin feature/done:feature/done"
+            |> ignore<string>
+
+            git "clone" "worktree add next feature/done" |> ignore<string>
+
+            git "clone" "worktree add -b other \"old path\" feature/done"
+            |> ignore<string>
+
+            let oldPath = git "clone/old path" "rev-parse --show-toplevel"
+            let doneTip = git "source" "rev-parse HEAD"
+            git "source" "switch main" |> ignore<string>
+
+            if target <> "main" then
+                git "source" $"branch --move {target}" |> ignore<string>
+
+            git "source" "merge --no-ff --message=merged feature/done"
+            |> ignore<string>
+
+            git "source" "branch --delete feature/done" |> ignore<string>
+            git "source" "branch next" |> ignore<string>
+            newTree "next"
+
+            Assert.That(
+                git "clone/next" "branch --show-current",
+                Is.EqualTo "next"
+            )
+
+            Assert.That(Directory.Exists oldPath, Is.False)
+            let trees = git "clone" "worktree list --porcelain"
+            Assert.That(trees, Does.Not.Contain "branch refs/heads/other")
+
+            Assert.That(
+                git "clone" "rev-parse feature/done",
+                Is.EqualTo doneTip
+            )
+        )
+
+    [<Test>]
+    member self.DoNotCleanUpBasedOnMergesInAFork() =
+        WithClone(fun git newTree ->
+            git "." "clone --bare source upstream" |> ignore<string>
+            git "clone" "remote add upstream ../upstream" |> ignore<string>
+            git "source" "commit --allow-empty --message=fork" |> ignore<string>
+            git "clone" "fetch origin main:topic" |> ignore<string>
+            git "clone" "worktree add topic topic" |> ignore<string>
+            git "clone" "worktree add -b done done main" |> ignore<string>
+
+            newTree "next"
+
+            let trees = git "clone" "worktree list --porcelain"
+            Assert.That(trees, Does.Contain "branch refs/heads/topic")
+            Assert.That(trees, Does.Not.Contain "branch refs/heads/done")
+        )
+
+    [<Test>]
+    member self.IgnoreStaleMainWhenNoMergeTargetExists() =
+        WithClone(fun git newTree ->
+            git "clone" "worktree add -b topic topic main" |> ignore<string>
+
+            git "clone" "update-ref refs/remotes/origin/main main"
+            |> ignore<string>
+
+            git "source" "branch --move develop" |> ignore<string>
+
+            newTree "next"
+
+            let trees = git "clone" "worktree list --porcelain"
+            Assert.That(trees, Does.Contain "branch refs/heads/topic")
+            Assert.That(trees, Does.Contain "branch refs/heads/next")
+        )
+
+    [<Test>]
+    member self.KeepWorktreesWithLocalWorkAndProtectedCheckouts() =
+        WithClone(fun git newTree ->
+            git "clone" "worktree add main main" |> ignore<string>
+            git "clone" "worktree add --detach detached main" |> ignore<string>
+
+            let branches =
+                [
+                    "master"
+                    "trunk"
+                    "stable"
+                    "local"
+                    "locked"
+                    "dirty"
+                    "staged"
+                    "ignored"
+                ]
+
+            for branch in branches do
+                git "clone" $"worktree add -b {branch} {branch} main"
+                |> ignore<string>
+
+            git "clone" "worktree lock locked" |> ignore<string>
+            git "clone" "config user.name Test" |> ignore<string>
+            git "clone" "config user.email test@example.org" |> ignore<string>
+
+            git "clone/local" "commit --allow-empty --message=local"
+            |> ignore<string>
+
+            let writeFile branch name contents =
+                let path = git $"clone/{branch}" "rev-parse --show-toplevel"
+                File.WriteAllText(Path.Combine(path, name), contents)
+
+            git "clone" "config status.showUntrackedFiles no" |> ignore<string>
+            writeFile "dirty" "notes" "unfinished"
+            writeFile "staged" "notes" "unfinished"
+            git "clone/staged" "add notes" |> ignore<string>
+            writeFile "ignored" ".env" "local settings"
+            let gitDir = git "clone" "rev-parse --absolute-git-dir"
+            File.AppendAllText(Path.Combine(gitDir, "info/exclude"), "\n.env\n")
+
+            newTree "next"
+
+            let trees = git "clone" "worktree list --porcelain"
+            Assert.That(trees, Does.Contain "detached")
+
+            for branch in "main" :: "next" :: branches do
+                Assert.That(trees, Does.Contain $"branch refs/heads/{branch}")
+        )
+
     [<Test>]
     member self.PruneDeletedBranchBeforeFetchingNestedBranch() =
         WithClone(fun git newTree ->
